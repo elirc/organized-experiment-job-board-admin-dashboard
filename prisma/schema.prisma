@@ -1,0 +1,207 @@
+// This schema defines the job board admin domain, including auth sessions,
+// role-based access, moderation state, saved searches, and audit logging.
+// It is consumed by src/lib/db/prisma.ts and all repository files under src/repositories.
+// Junior engineers often forget to model workflow timestamps and actor references,
+// which makes state transitions impossible to audit later.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  PLATFORM_ADMIN
+  MODERATOR
+  SUPPORT_ANALYST
+  EMPLOYER
+}
+
+enum JobPostingStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+  REJECTED
+  FLAGGED
+  ARCHIVED
+}
+
+enum EmploymentType {
+  FULL_TIME
+  PART_TIME
+  CONTRACT
+  TEMPORARY
+  INTERN
+}
+
+enum ModerationReason {
+  SPAM
+  FRAUD
+  POLICY
+  QUALITY
+  DUPLICATE
+  OTHER
+}
+
+enum ModerationFlagStatus {
+  OPEN
+  RESOLVED
+}
+
+enum SavedSearchScope {
+  JOB_POSTINGS
+  MODERATION_QUEUE
+}
+
+enum SavedSearchRunSource {
+  MANUAL
+  SCHEDULED
+}
+
+enum AuditAction {
+  SESSION_CREATED
+  JOB_POSTING_CREATED
+  JOB_POSTING_SUBMITTED
+  JOB_POSTING_APPROVED
+  JOB_POSTING_REJECTED
+  MODERATION_FLAG_CREATED
+  MODERATION_FLAG_RESOLVED
+  SAVED_SEARCH_CREATED
+  SAVED_SEARCH_UPDATED
+  SAVED_SEARCH_DELETED
+  SAVED_SEARCH_RUN
+}
+
+model Organization {
+  id          String       @id @default(cuid())
+  name        String
+  slug        String       @unique
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  users       User[]
+  jobPostings JobPosting[]
+}
+
+model User {
+  id                    String             @id @default(cuid())
+  email                 String             @unique
+  name                  String
+  role                  UserRole
+  organizationId        String?
+  createdAt             DateTime           @default(now())
+  updatedAt             DateTime           @updatedAt
+  organization          Organization?      @relation(fields: [organizationId], references: [id])
+  sessions              Session[]
+  savedSearches         SavedSearch[]
+  submittedJobPostings  JobPosting[]       @relation("SubmittedJobPostings")
+  reviewedJobPostings   JobPosting[]       @relation("ReviewedJobPostings")
+  raisedFlags           ModerationFlag[]   @relation("RaisedFlags")
+  resolvedFlags         ModerationFlag[]   @relation("ResolvedFlags")
+  triggeredSearchRuns   SavedSearchRun[]   @relation("TriggeredSearchRuns")
+  auditLogs             AuditLog[]
+}
+
+model Session {
+  id         String   @id @default(cuid())
+  tokenHash  String   @unique
+  userId     String
+  createdAt  DateTime @default(now())
+  expiresAt  DateTime
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model JobPosting {
+  id               String             @id @default(cuid())
+  organizationId   String
+  submittedById    String
+  reviewedById     String?
+  title            String
+  description      String
+  location         String
+  employmentType   EmploymentType
+  salaryMin        Int?
+  salaryMax        Int?
+  status           JobPostingStatus   @default(DRAFT)
+  rejectionReason  String?
+  submittedAt      DateTime?
+  reviewedAt       DateTime?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  organization     Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  submittedBy      User               @relation("SubmittedJobPostings", fields: [submittedById], references: [id], onDelete: Restrict)
+  reviewedBy       User?              @relation("ReviewedJobPostings", fields: [reviewedById], references: [id], onDelete: Restrict)
+  moderationFlags  ModerationFlag[]
+
+  @@index([organizationId, status])
+  @@index([submittedById])
+  @@index([status, submittedAt])
+}
+
+model ModerationFlag {
+  id              String               @id @default(cuid())
+  jobPostingId    String
+  raisedById      String?
+  resolvedById    String?
+  reason          ModerationReason
+  note            String
+  status          ModerationFlagStatus @default(OPEN)
+  resolutionNote  String?
+  createdAt       DateTime             @default(now())
+  resolvedAt      DateTime?
+  jobPosting      JobPosting           @relation(fields: [jobPostingId], references: [id], onDelete: Cascade)
+  raisedBy        User?                @relation("RaisedFlags", fields: [raisedById], references: [id], onDelete: SetNull)
+  resolvedBy      User?                @relation("ResolvedFlags", fields: [resolvedById], references: [id], onDelete: SetNull)
+
+  @@index([jobPostingId, status])
+  @@index([status, createdAt])
+}
+
+model SavedSearch {
+  id             String            @id @default(cuid())
+  ownerId        String
+  name           String
+  scope          SavedSearchScope
+  filters        Json
+  lastRunAt      DateTime?
+  lastMatchCount Int?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  owner          User              @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  runs           SavedSearchRun[]
+
+  @@index([ownerId, scope])
+}
+
+model SavedSearchRun {
+  id            String               @id @default(cuid())
+  savedSearchId String
+  triggeredById String?
+  source        SavedSearchRunSource
+  matchCount    Int
+  snapshot      Json
+  createdAt     DateTime             @default(now())
+  savedSearch   SavedSearch          @relation(fields: [savedSearchId], references: [id], onDelete: Cascade)
+  triggeredBy   User?                @relation("TriggeredSearchRuns", fields: [triggeredById], references: [id], onDelete: SetNull)
+
+  @@index([savedSearchId, createdAt])
+}
+
+model AuditLog {
+  id         String      @id @default(cuid())
+  actorId    String?
+  action     AuditAction
+  entityType String
+  entityId   String
+  metadata   Json?
+  createdAt  DateTime    @default(now())
+  actor      User?       @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorId, createdAt])
+}
