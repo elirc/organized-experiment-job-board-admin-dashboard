@@ -63,3 +63,73 @@
 5. `src/repositories/savedSearchRepository.ts` — `listAllWithOwners()`, `createRun()`, and `updateByOwner()` perform the persisted batch work.
 6. `src/repositories/jobPostingRepository.ts` — `listForAdmin()` executes each search query.
 7. Returns `{ results }`
+
+---
+
+## Line-pinned additions
+
+The flows above name functions. The flows below pin every hop to a line, and they cover the paths the original list skipped: sign-in, reject, resolve, and the digest loop in detail. All line numbers were re-read from the files for this revision.
+
+## Flow: Sign in as a seeded user (no password)
+
+1. `src/components/admin/SessionPanel.tsx:8-13`: the four demo emails are hard-coded. `:16` preselects `admin@jobboard.local`.
+2. `:86`: the button calls `signIn(email)`, which is `signInMutation.mutateAsync` (`src/hooks/useSession.ts:18-27`). It sends `POST /api/auth/session` with `{ email }`.
+3. `src/app/api/auth/session/route.ts:25`: `signInSchema.parse` checks only that the value is an email.
+4. `src/services/authService.ts:18-22`: user lookup, 404 if missing.
+5. `:24-31`: random token, 14-day expiry, hashed row insert.
+6. `:33-41`: `SESSION_CREATED` audit with `entityId: user.id`.
+7. `route.ts:30-38`: `Set-Cookie` with `httpOnly` and `sameSite=lax`.
+8. `useSession.ts:24-26`: invalidates `["session"]`, which refetches `GET /api/auth/session` (`route.ts:16-21`). That returns `{ user }` built in `session.ts:32-38`.
+
+There is no step where a secret is verified. See Finding A1 in `docs/architecture/auth-and-permissions.md`.
+
+## Flow: Moderator rejects a posting
+
+1. `src/components/admin/AdminJobPostingsPanel.tsx:101-106`: `window.prompt("Rejection reason")`. An empty or cancelled prompt sends nothing (`:103`).
+2. `src/hooks/useAdminJobPostings.ts:65-72`: `POST /api/admin/job-postings/{id}/reject` with `{ rejectionReason }`.
+3. `src/app/api/admin/job-postings/[jobPostingId]/reject/route.ts:21`: `requirePermission(request, "adminJobsReview")`.
+4. `:22`: `rejectJobPostingSchema` requires a trimmed, non-empty reason of at most 500 characters (`src/lib/validation/jobPostingSchemas.ts:63-65`). A prompt answer of `"   "` passes the client check at `:103`, then fails here with 400.
+5. `src/services/jobPostingService.ts:118-126`: load, 404, then 409 unless the status is `SUBMITTED` or `FLAGGED`.
+6. `:128-133`: `updateReview({ status: "REJECTED", rejectionReason })` sets `reviewedAt` (`jobPostingRepository.ts:95`).
+7. `:135-143`: `JOB_POSTING_REJECTED` audit with `previousStatus`. The reason text is not in the audit metadata. It lives only on the posting row, where a later approve overwrites it with `null` (`jobPostingService.ts:101`, `jobPostingRepository.ts:96`). This can happen if the posting is flagged first, because flagging re-opens review.
+8. `useAdminJobPostings.ts:71`: `refreshAdminData` invalidates the jobs, moderation, and saved-search queries (`:48-54`).
+
+## Flow: Moderator resolves a flag
+
+1. `src/components/admin/ModerationQueuePanel.tsx:39-47`: prompt for a resolution note, then `resolveFlag({ jobPostingId, flagId, resolutionNote })`.
+2. `src/hooks/useAdminJobPostings.ts:83-93`: `POST /api/admin/job-postings/{jobPostingId}/moderation-flags/{flagId}/resolve`.
+3. `src/app/api/admin/job-postings/[jobPostingId]/moderation-flags/[flagId]/resolve/route.ts:21`: `moderationManage`.
+4. `:22`: `moderationFlagResolveSchema` (`jobPostingSchemas.ts:72-74`).
+5. `src/services/moderationService.ts:67`: `findOpenByIdAndJob(flagId, jobPostingId)` (`moderationFlagRepository.ts:23-31`) requires id, parent, and `OPEN` to match together. A flag id under the wrong posting, or an already-resolved flag, returns 404 (`:69-71`).
+6. `:73-77`: `resolve()` updates `where: { id }` (`moderationFlagRepository.ts:35`). The parent check happened in step 5, so this is safe unless two resolves race. Then both pass step 5, and the second overwrites `resolvedById` and `resolutionNote`.
+7. `:79-87`: `MODERATION_FLAG_RESOLVED` audit.
+8. The posting is **not** touched and stays `FLAGGED` (Finding D3 in `domain-model.md`).
+
+## Flow: Digest loop in detail
+
+1. `src/app/api/internal/saved-search-digests/run/route.ts:18`: token guard.
+2. `:19`: `runSavedSearchDigests()` (`src/jobs/runSavedSearchDigests.ts:11-13`) is a one-line pass-through.
+3. `src/services/savedSearchService.ts:168`: `listAllWithOwners()` loads every saved search with no pagination (`savedSearchRepository.ts:47-53`).
+4. `:171`: a sequential `for...of` loop. For each search:
+   - `:172` re-parses the filters (a `ZodError` here aborts the whole batch);
+   - `:173` forces `hasOpenFlags: true` for `MODERATION_QUEUE`;
+   - `:174` runs a full `listForAdmin()` with all includes;
+   - `:176-185` creates a run row with `triggeredById: savedSearch.ownerId`, so the scheduler's actions are attributed to the owner;
+   - `:187-190` sets `lastRunAt: new Date()`, not `run.createdAt` as the manual path does (`:142`);
+   - `:192-196` pushes `{ savedSearchId, ownerEmail, matchCount }`.
+5. No `SAVED_SEARCH_RUN` audit is written on this path, unlike the manual path (`:146-155`).
+6. No digest is sent. Despite the name, nothing emails or notifies anyone. The results only come back in the HTTP response.
+
+## Flow: Manual run of a MODERATION_QUEUE search
+
+The original flow trace stops at "Returns". Two details matter for what the response contains:
+
+- `matches` comes from `listForAdmin(normalizedFilters)` (`savedSearchService.ts:124`), so the stored filters apply.
+- `moderationQueue` comes from `moderationFlagRepository.listQueue()` (`:125-128`) with **no filter**. It contains every open flag in the system, whatever the saved search's `query` or `statuses` say. A saved search named "Acme flags only" still returns every organization's open flags in that field.
+
+## Trace exercises
+
+1. **Goal:** find where an employer's organization id comes from. **Check:** follow `src/app/api/employer/job-postings/route.ts:18-24` to `jobPostingService.ts:45`. Answer: the session, never the body.
+2. **Goal:** find which flow writes `reviewedById` without a review decision. **Check:** search for `updateReview(` callers. Answer: `moderationService.ts:39`.
+3. **Goal:** explain why a resolved flag still leaves the posting in the posting queue. **Check:** the resolve flow, step 8.
+4. **Goal:** say what happens to digest results for a search whose owner was deleted. **Check:** `schema.prisma:175` cascades the delete, so the search no longer exists and is not in step 3's list.

@@ -206,3 +206,37 @@ What engineers notice:
   - `src/jobs/runSavedSearchDigests.ts`: verify the background entry point stays thin.
   - `tests/job-posting-state-transition.test.ts`: verify the invalid transition is asserted at the service layer.
 - Strong reviewer flag: A junior reviewer may ignore cache invalidation or boundary tests because “the app still works locally”; a stronger reviewer knows stale data and missing tests become production issues fast.
+
+## Post-build review: where the shipped code diverges from this journal
+
+A later code review checked each decision and slice above against the code. The journal records intent. This section records what shipped, so readers do not take the intent as fact.
+
+### Decision 2 (auth) as shipped
+The custom session is half-built. Token generation, hashing, cookie flags, and server-side expiry match the decision (`session-cookie.ts:11-17`, `authService.ts:24-31`, `sessionRepository.ts:18-30`). The credential check that a "custom auth" choice implies does not exist. `signIn(email)` succeeds for any existing email (`authService.ts:17-47`). The "Senior" line, "reduce blast radius", is true for a leaked sessions table and irrelevant to the front door. Before any non-local deployment, this decision has to be revisited: either add a credential or adopt the managed option the journal rejected.
+
+### Stage 6 ("services are the sole owners of status transitions") as shipped
+- Two services write `JobPosting.status`: `jobPostingService` with `reviewableStatuses`, and `moderationService.createFlag` with its own rule (`moderationService.ts:37-45`).
+- One route reads postings without a service (`src/app/api/admin/job-postings/[jobPostingId]/route.ts:23`).
+- "Owns audit logging" is true per method, but no method is atomic. No `$transaction` exists in `src`.
+
+### Stage 9 (tests) as shipped
+Four tests exist, one assertion each. Each test is analyzed in `testing-rationale.md`. The isolation test passes even if the isolation is removed.
+
+### Slice reviewer checks, re-run against the code
+
+| Slice check | Holds? | Evidence |
+| --- | --- | --- |
+| Slice 1: verify 401 versus 403 behavior | yes | `guards.ts:27-29` (401), `:17-19` (403) |
+| Slice 1: verify raw tokens are never stored | yes | `authService.ts:28` stores the hash |
+| Slice 1: "where do ownership checks happen for employer actions" | partly | writes take org from the session (`jobPostingService.ts:45`); there are no employer reads to check |
+| Slice 2: `ApiError` and `ZodError` translated consistently | yes, but | `SyntaxError` from bad JSON becomes 500 (`handle-route.ts:40-45`) |
+| Slice 3: `findByIdForOrganization()` includes `organizationId` | yes | `jobPostingRepository.ts:64-68`, but no route uses it |
+| Slice 3: review transitions reject invalid current states | sequentially yes; concurrently no | Finding R1 |
+| Slice 4: resolving a flag does not silently approve | yes | `moderationService.ts:73-77` touches only the flag |
+| Slice 4: owner-scoped update and delete | yes | `savedSearchRepository.ts:77-81`, `:87-91` |
+| Slice 5: mutation success invalidates all affected queries | mostly | review mutations refresh three keys (`useAdminJobPostings.ts:48-54`); the employer submit mutation invalidates nothing (`EmployerSubmissionPanel.tsx:17-30`), which is harmless today because employers cannot see the queue |
+
+### Things the journal never mentioned that a reviewer should know
+- `INTERNAL_JOB_TOKEN`, `DATABASE_URL`, and the optional `SESSION_COOKIE_NAME` are read from the environment (`guards.ts:55`, `schema.prisma:13`, `session.ts:15`), and no `.env.example` documents them.
+- The digest is triggered only over HTTP. No scheduler configuration exists in the repo.
+- `next` is pinned to `^15.0.0`, while route handlers type `params` synchronously. See Note R3 in `docs/architecture/request-lifecycle.md`; whether this breaks the build is unverified.

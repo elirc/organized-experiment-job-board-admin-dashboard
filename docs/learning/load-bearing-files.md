@@ -62,3 +62,60 @@
 - What it calls: Environment configuration via `DATABASE_URL`.
 - What would break or become insecure if this file were wrong: The rest of the architecture would sit on a weak data model with missing constraints or missing workflow metadata.
 - What a junior engineer would likely miswrite here: Omitting actor references like `reviewedById` and later discovering audit questions cannot be answered.
+
+---
+
+## Verified anchors and corrections for the files above
+
+These notes were re-checked against the code. Where an entry above is incomplete or wrong, the correction is stated here.
+
+### `src/lib/auth/guards.ts`
+- Callers, complete: all 13 route files except `src/app/api/auth/session/route.ts`. The list above names only four.
+- Line anchors: `assertPermissionForUser` `:16-22`, `requireSessionUser` `:24-32`, `requirePermission` `:34-40`, `requireEmployerMembership` `:42-51`, `requireInternalJobToken` `:53-62`.
+- Unstated weakness: the guards trust whatever `getRequestSessionUser()` returns, and that user can be minted with only an email (`authService.ts:17-47`). The guards are correct. The identity feeding them is not authenticated.
+
+### `src/services/jobPostingService.ts`
+- "Scoped employer reads": `getEmployerJobPosting()` (`:76-84`) has no route caller. Only a test reaches it.
+- A second caller of `jobPostingRepository` bypasses this service. `src/app/api/admin/job-postings/[jobPostingId]/route.ts:23` calls `findById()` directly, and `moderationService.ts:24` and `:39` read and write postings without this service's transition guard.
+- Line anchors: `reviewableStatuses` `:18`, submit `:40-66`, approve `:86-115`, reject `:117-146`.
+
+### `src/repositories/jobPostingRepository.ts`
+- Callers, complete: `jobPostingService.ts`, `moderationService.ts`, `savedSearchService.ts`, and the admin detail route. The list above omits the last two.
+- `adminInclude` (`:13-25`) includes full `submittedBy` and `reviewedBy` `User` rows. `User` has no secret columns (`schema.prisma:88-105`), so nothing sensitive leaks today. A future `passwordHash` column would leak through every admin list response unless these includes switch to `select`.
+- `findById()` overrides `adminInclude.moderationFlags` to include resolved flags (`:51-58`). List views show only open flags.
+
+### `src/services/moderationService.ts`
+- Line anchors: `createFlag` `:16-59`, status rule `:37`, hold write `:39-44`, `resolveFlag` `:61-90`.
+- Unstated: this file is a second writer of `JobPosting.status` with its own rule. It overwrites `reviewedById` and `reviewedAt` (Finding D2 in `domain-model.md`).
+
+### `src/services/savedSearchService.ts`
+- Line anchors: `coerceFiltersForScope` `:21-33`, `update` `:63-96`, `runByOwner` `:115-165`, `runScheduledDigests` `:167-200`.
+- Unstated: the digest path writes no audit row, attributes runs to the owner (`:178`), and aborts the whole batch on one bad stored filter (`:172`).
+
+### `src/app/api/auth/session/route.ts`
+- The "what would break" list omits the most important fact: this route authenticates by email only. See Finding A1.
+
+### `src/lib/http/handle-route.ts`
+- Unstated: non-Zod, non-ApiError errors, including malformed request JSON, become an unlogged 500 (`:40-45`).
+
+## Files the original list missed
+
+### `src/lib/queries/jobPostingFilters.ts`
+- What it does: translates validated filters into a Prisma `where` (`buildJobPostingWhereClause`, `:13-50`).
+- What calls it: `jobPostingRepository.listForAdmin()` (`:75`), which serves the admin list, manual saved-search runs, and the digest.
+- What would break: every list and saved search. A bug here returns too much or too little across three features at once.
+- What a junior would miswrite: forgetting `mode: "insensitive"` (`:18-20`), or reading `reasons` from the filter type without adding a branch. That second gap is already present.
+
+### `src/repositories/savedSearchRepository.ts`
+- What it does: owner-scoped CRUD plus run history.
+- Load-bearing because `ownerId` appears in every `where` except `listAllWithOwners()` (`:47-53`). That method is intentionally global for the digest. Calling it from a user-facing route would leak every user's searches.
+
+### `src/lib/auth/session-cookie.ts`
+- Two functions (`:11-17`). If `hashSessionToken` changed algorithm or encoding, every existing session would stop resolving at once. That forces a global sign-out, which is safe but disruptive.
+
+### `src/components/admin/SessionPanel.tsx`
+- Load-bearing for security posture rather than logic. It advertises the seeded staff emails (`:8-13`), which, combined with email-only sign-in, are the keys to the admin console.
+
+## Check
+
+**Goal:** confirm the complete caller list for `jobPostingRepository`. **Check (reading):** search `src` for `jobPostingRepository.`. Expected files: the three services and `src/app/api/admin/job-postings/[jobPostingId]/route.ts`. The search also matches `src/lib/queries/jobPostingFilters.ts:3`, but that hit is a doc comment, not a call.
